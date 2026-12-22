@@ -1522,6 +1522,39 @@ def with_thread_limits():
     return decorator
 
 
+def scattered_paged_attn_buffers(block_tables, slot_mapping, size, block_size, pad_block, dtype, with_block_ends=False):
+    """HPUModelRunner.get_habana_paged_attn_buffers without contiguous PA, padded to size entries. In numpy: a
+    long-context spec decode step lists more than 100K entries, which took tens of ms per step as Python lists."""
+    lens = np.array([len(bt) for bt in block_tables], dtype=np.int64)
+    num_entries = int(lens.sum())
+    block_list = np.full(size, pad_block, dtype=np.int64)
+    converted, pos = {}, 0  # the token rows of a spec decode request share one table object
+    for bt, n in zip(block_tables, lens.tolist()):
+        if id(bt) not in converted:
+            converted[id(bt)] = np.array(bt, dtype=np.int64)
+        block_list[pos:pos + n] = converted[id(bt)]
+        pos += n
+    block_groups = np.full(size, -1, dtype=np.int64)
+    block_groups[:num_entries] = np.repeat(np.arange(len(lens)), lens)
+    last_usage = np.array([slot[0] % block_size + 1 for slot in slot_mapping[:len(lens)]], dtype=np.int64)
+    block_usage = np.ones(size, dtype=np.int64)
+    block_usage[:num_entries] = block_size
+    block_usage[np.cumsum(lens)[lens > 0] - 1] = last_usage[lens > 0]
+    # The values 0 .. block_size in dtype, picked by index: a cast of the whole tensor runs in an OpenMP region, which
+    # costs several ms per step when the CPUs are busy.
+    values = torch.arange(block_size + 1).to(dtype)
+    bits = values.view(torch.int16 if values.element_size() == 2 else torch.int32).numpy()
+    buffers = (torch.from_numpy(block_list), torch.from_numpy(block_groups),
+               torch.from_numpy(bits[block_usage]).view(dtype))
+    if not with_block_ends:
+        return buffers
+    # tokens of the row up to the end of each block
+    block_ends = np.ones(size, dtype=np.int32)
+    blocks_after = np.repeat(np.cumsum(lens), lens) - np.arange(num_entries) - 1
+    block_ends[:num_entries] = blocks_after * block_size + np.repeat(last_usage, lens)
+    return (*buffers, torch.from_numpy(block_ends))
+
+
 class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
     def __init__(
@@ -1969,7 +2002,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
     def _resolve_all_blocks(self, block_table_list: list[list[int]]) -> list[list[int]]:
         if not getattr(self, 'defragmenter', None):
-            return [[self._resolve_block(b) for b in bl] for bl in block_table_list]
+            # the token rows of a spec decode request share one table object: resolve it once, keep it shared
+            resolved: dict[int, list[int]] = {}
+            for bl in block_table_list:
+                if id(bl) not in resolved:
+                    resolved[id(bl)] = [self._resolve_block(b) for b in bl]
+            return [resolved[id(bl)] for bl in block_table_list]
 
         return self.defragmenter.resolve_all(block_table_list)
 
@@ -3725,6 +3763,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 position (async speculative decoding).
         """
         block_size = self.attn_block_size if block_size is None else block_size
+        if not self.use_contiguous_pa or force_non_contiguous:
+            num_entries = sum(len(bt) for bt in block_tables)
+            size = self.bucketing_manager.find_decode_bucket(batch_size, num_entries)[2]
+            size = max(size + self.get_dp_padding(size), num_entries)
+            return scattered_paged_attn_buffers(block_tables, slot_mapping, size, block_size, self._PAD_BLOCK_ID,
+                                                self.model_config.dtype, with_block_ends)
         last_block_usage = [slot[0] % block_size + 1 for slot in slot_mapping]
         block_groups = [[i] * len(bt) for i, bt in enumerate(block_tables)]
         block_usage = [[block_size] * (len(bt) - 1) + [lbu] for bt, lbu in zip(block_tables, last_block_usage) if bt]
@@ -3736,55 +3780,43 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         assert len(block_list) == len(block_groups)
         assert len(block_list) == len(block_usage)
 
-        padding_fn = None
-        block_bucket_size: int
-        use_contiguous = self.use_contiguous_pa and not force_non_contiguous
-        if use_contiguous:
-            actual_blocks_needed = max(block_list) + 1 if block_list else 0
+        actual_blocks_needed = max(block_list) + 1 if block_list else 0
 
-            block_bucket_size = \
-                self.bucketing_manager.find_decode_bucket(batch_size,
-                                                          actual_blocks_needed)[2]
-            block_bucket_size += self.get_dp_padding(block_bucket_size)
-            block_bucket_size = max(block_bucket_size, actual_blocks_needed)
-            # After a model stash-restore the KV cache may be reinitialized with
-            # fewer blocks than the bucket table was built for.  Cap so that
-            # block_bucket_size never exceeds the allocated KV cache size
-            # (PAD_BLOCK_ID + 1 = total_blocks including the pad block), which
-            # keeps narrow()/shape checks in flat_pa valid and prevents OOB reads.
-            kv_total_blocks = self._PAD_BLOCK_ID + 1
-            if block_bucket_size > kv_total_blocks:
-                # Fail fast if actual requests need more blocks than are
-                # allocated.
-                if actual_blocks_needed > kv_total_blocks:
-                    raise RuntimeError(f"actual_blocks_needed ({actual_blocks_needed}) "
-                                       f"exceeds total KV blocks ({kv_total_blocks}). "
-                                       "The KV cache is under-provisioned for the current "
-                                       "batch; cannot proceed safely after stash-restore.")
-                if not getattr(self, '_block_bucket_cap_warned', False):
-                    logger.warning(
-                        "block_bucket_size (%d) exceeds total KV blocks "
-                        "(%d); capping to prevent OOB after stash-restore. "
-                        "This is expected on a model swap with a smaller "
-                        "KV cache.", block_bucket_size, kv_total_blocks)
-                    self._block_bucket_cap_warned = True
-                block_bucket_size = kv_total_blocks
+        block_bucket_size = \
+            self.bucketing_manager.find_decode_bucket(batch_size,
+                                                      actual_blocks_needed)[2]
+        block_bucket_size += self.get_dp_padding(block_bucket_size)
+        block_bucket_size = max(block_bucket_size, actual_blocks_needed)
+        # After a model stash-restore the KV cache may be reinitialized with
+        # fewer blocks than the bucket table was built for.  Cap so that
+        # block_bucket_size never exceeds the allocated KV cache size
+        # (PAD_BLOCK_ID + 1 = total_blocks including the pad block), which
+        # keeps narrow()/shape checks in flat_pa valid and prevents OOB reads.
+        kv_total_blocks = self._PAD_BLOCK_ID + 1
+        if block_bucket_size > kv_total_blocks:
+            # Fail fast if actual requests need more blocks than are
+            # allocated.
+            if actual_blocks_needed > kv_total_blocks:
+                raise RuntimeError(f"actual_blocks_needed ({actual_blocks_needed}) "
+                                   f"exceeds total KV blocks ({kv_total_blocks}). "
+                                   "The KV cache is under-provisioned for the current "
+                                   "batch; cannot proceed safely after stash-restore.")
+            if not getattr(self, '_block_bucket_cap_warned', False):
+                logger.warning(
+                    "block_bucket_size (%d) exceeds total KV blocks "
+                    "(%d); capping to prevent OOB after stash-restore. "
+                    "This is expected on a model swap with a smaller "
+                    "KV cache.", block_bucket_size, kv_total_blocks)
+                self._block_bucket_cap_warned = True
+            block_bucket_size = kv_total_blocks
 
-            indices: list[Any]
-            indices = [None] * block_bucket_size
-            for i, bid in enumerate(block_list):
-                indices[bid] = i
+        indices: list[Any]
+        indices = [None] * block_bucket_size
+        for i, bid in enumerate(block_list):
+            indices[bid] = i
 
-            def padding_fn(tensor, pad_value):
-                return gather_list(tensor, indices, pad_value)
-        else:
-            block_bucket_size = \
-                self.bucketing_manager.find_decode_bucket(batch_size,
-                                                          len(block_list))[2]
-            block_bucket_size += self.get_dp_padding(block_bucket_size)
-
-            def padding_fn(tensor, pad_value):
-                return pad_list(tensor, block_bucket_size, itertools.repeat(pad_value))
+        def padding_fn(tensor, pad_value):
+            return gather_list(tensor, indices, pad_value)
 
         block_list = padding_fn(block_list, self._PAD_BLOCK_ID)
         block_groups = padding_fn(block_groups, -1)
